@@ -19,6 +19,7 @@ from vibe.setup.auth.browser_sign_in_gateway import (
 
 class BrowserSignInStatus(StrEnum):
     OPENING_BROWSER = "opening_browser"
+    BROWSER_OPEN_FAILED = "browser_open_failed"
     WAITING_FOR_BROWSER_SIGN_IN = "waiting_for_browser_sign_in"
     EXCHANGING = "exchanging"
     COMPLETED = "completed"
@@ -90,7 +91,10 @@ class BrowserSignInService:
         return await self._complete_attempt(attempt)
 
     async def authenticate(
-        self, event_callback: BrowserSignInEventCallback | None = None
+        self,
+        event_callback: BrowserSignInEventCallback | None = None,
+        *,
+        require_browser: bool = True,
     ) -> str:
         attempt = await self.start_attempt()
         event = BrowserSignInAttemptStarted(
@@ -99,7 +103,13 @@ class BrowserSignInService:
         if event_callback is not None:
             event_callback(event)
         self._emit_status(event_callback, BrowserSignInStatus.OPENING_BROWSER)
-        self._open_browser_or_raise(attempt.sign_in_url)
+        if not self._try_open_browser(attempt.sign_in_url):
+            if require_browser:
+                raise BrowserSignInError(
+                    "Failed to open browser for sign-in.",
+                    code=BrowserSignInErrorCode.OPEN_BROWSER_FAILED,
+                )
+            self._emit_status(event_callback, BrowserSignInStatus.BROWSER_OPEN_FAILED)
         return await self._complete_attempt(attempt, event_callback=event_callback)
 
     async def _complete_attempt(
@@ -182,20 +192,11 @@ class BrowserSignInService:
         if callback is not None:
             callback(BrowserSignInStatusChanged(status=status))
 
-    def _open_browser_or_raise(self, sign_in_url: str) -> None:
+    def _try_open_browser(self, sign_in_url: str) -> bool:
         try:
-            browser_opened = self._open_browser(sign_in_url)
-        except Exception as err:
-            raise BrowserSignInError(
-                "Failed to open browser for sign-in.",
-                code=BrowserSignInErrorCode.OPEN_BROWSER_FAILED,
-            ) from err
-
-        if not browser_opened:
-            raise BrowserSignInError(
-                "Failed to open browser for sign-in.",
-                code=BrowserSignInErrorCode.OPEN_BROWSER_FAILED,
-            )
+            return self._open_browser(sign_in_url)
+        except Exception:
+            return False
 
 
 def _generate_code_verifier() -> str:

@@ -8,6 +8,7 @@ import hashlib
 from types import SimpleNamespace
 from typing import cast
 from urllib.parse import urlencode
+import webbrowser
 
 import pytest
 
@@ -257,6 +258,58 @@ async def test_authenticate_raises_when_browser_cannot_be_opened() -> None:
         ),
         BrowserSignInStatusChanged(status=BrowserSignInStatus.OPENING_BROWSER),
     ]
+
+
+@pytest.mark.asyncio
+async def test_authenticate_polls_without_a_browser_when_it_is_optional() -> None:
+    events: list[BrowserSignInEvent] = []
+    gateway, service = build_test_service(
+        poll_results=[
+            BrowserSignInPollResult(status="completed", exchange_token="exchange-1")
+        ],
+        open_browser=lambda _: False,
+    )
+
+    api_key = await service.authenticate(events.append, require_browser=False)
+
+    assert api_key == "sk-browser-key"
+    assert gateway.polled_urls == [TEST_POLL_URL]
+    assert events == [
+        BrowserSignInAttemptStarted(
+            sign_in_url=TEST_SIGN_IN_URL,
+            expires_at=build_sign_in_process(TEST_NOW).expires_at,
+        ),
+        BrowserSignInStatusChanged(status=BrowserSignInStatus.OPENING_BROWSER),
+        BrowserSignInStatusChanged(status=BrowserSignInStatus.BROWSER_OPEN_FAILED),
+        BrowserSignInStatusChanged(
+            status=BrowserSignInStatus.WAITING_FOR_BROWSER_SIGN_IN
+        ),
+        BrowserSignInStatusChanged(status=BrowserSignInStatus.EXCHANGING),
+        BrowserSignInStatusChanged(status=BrowserSignInStatus.COMPLETED),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_authenticate_treats_a_raising_browser_opener_as_a_failed_open() -> None:
+    def raise_no_browser(_: str) -> bool:
+        raise webbrowser.Error("could not locate runnable browser")
+
+    gateway, service = build_test_service(
+        poll_results=[
+            BrowserSignInPollResult(status="completed", exchange_token="exchange-1")
+        ],
+        open_browser=raise_no_browser,
+    )
+
+    assert await service.authenticate(require_browser=False) == "sk-browser-key"
+    assert gateway.polled_urls == [TEST_POLL_URL]
+
+    _, strict_service = build_test_service(
+        poll_results=[], open_browser=raise_no_browser
+    )
+    with pytest.raises(BrowserSignInError) as err:
+        await strict_service.authenticate()
+    assert err.value.code is BrowserSignInErrorCode.OPEN_BROWSER_FAILED
 
 
 @pytest.mark.asyncio

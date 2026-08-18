@@ -53,6 +53,7 @@ SIGN_IN_URL_NATIVE_COPY_HINT = f"I{NATIVE_COPY_HINT[1:]}"
 SUCCESS_EXIT_DELAY_SECONDS: float = 2.0
 SIGN_IN_URL_HELP_DELAY_SECONDS: float = 4.0
 WAITING_FOR_AUTHENTICATION_MESSAGE = "Waiting for authentication..."
+BROWSER_OPEN_FAILED_STEP_DETAIL = "Browser not opened"
 STEP_DESCRIPTIONS = [
     ("Open browser", "Your browser should open automatically", "Browser opened"),
     ("Complete sign-in", WAITING_FOR_AUTHENTICATION_MESSAGE, "Sign-in confirmed."),
@@ -83,6 +84,7 @@ class BrowserSignInViewState:
     sign_in_url: str | None = None
     show_sign_in_url_help: bool = False
     reveal_sign_in_url: bool = False
+    browser_open_failed: bool = False
 
     @property
     def hint(self) -> str:
@@ -244,6 +246,7 @@ class BrowserSignInScreen(OnboardingScreen):
             sign_in_url=None,
             show_sign_in_url_help=False,
             reveal_sign_in_url=False,
+            browser_open_failed=False,
         )
         self._worker = self.run_worker(
             self._authenticate_in_browser(attempt_number),
@@ -258,7 +261,8 @@ class BrowserSignInScreen(OnboardingScreen):
         try:
             browser_sign_in = self._browser_sign_in_factory()
             api_key = await browser_sign_in.authenticate(
-                lambda event: self._on_event(attempt_number, event)
+                lambda event: self._on_event(attempt_number, event),
+                require_browser=False,
             )
         except asyncio.CancelledError:
             return
@@ -356,6 +360,15 @@ class BrowserSignInScreen(OnboardingScreen):
                     variant="pending",
                     running=True,
                 )
+            case BrowserSignInStatus.BROWSER_OPEN_FAILED:
+                # Polling continues, so the copy-URL prompt is the only way left
+                # to finish: surface it now instead of after the usual delay.
+                self._cancel_sign_in_url_help_timer()
+                state = replace(
+                    self.state,
+                    browser_open_failed=True,
+                    show_sign_in_url_help=self.state.sign_in_url is not None,
+                )
             case BrowserSignInStatus.WAITING_FOR_BROWSER_SIGN_IN:
                 state = replace(
                     self.state,
@@ -388,7 +401,11 @@ class BrowserSignInScreen(OnboardingScreen):
             zip(self._step_widgets, STEP_DESCRIPTIONS, strict=True)
         ):
             if index < state.step:
-                detail = done_detail
+                detail = (
+                    BROWSER_OPEN_FAILED_STEP_DETAIL
+                    if index == BrowserSignInStep.OPEN and state.browser_open_failed
+                    else done_detail
+                )
                 widget_class = "done"
             elif index == state.step:
                 detail = pending_detail

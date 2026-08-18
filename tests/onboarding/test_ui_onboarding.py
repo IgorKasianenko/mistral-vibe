@@ -242,7 +242,10 @@ def _build_unexpected_browser_sign_in_service_factory(
             self._outcome = outcome
 
         async def authenticate(
-            self, event_callback: Callable[[BrowserSignInEvent], None] | None = None
+            self,
+            event_callback: Callable[[BrowserSignInEvent], None] | None = None,
+            *,
+            require_browser: bool = True,
         ) -> str:
             if self._outcome == "completed":
                 if event_callback is not None:
@@ -556,7 +559,10 @@ async def test_ui_does_not_show_browser_opened_before_attempt_starts() -> None:
 
     class DelayedBrowserSignInService:
         async def authenticate(
-            self, event_callback: Callable[[BrowserSignInEvent], None] | None = None
+            self,
+            event_callback: Callable[[BrowserSignInEvent], None] | None = None,
+            *,
+            require_browser: bool = True,
         ) -> str:
             authenticate_started.set()
             await finish_authenticate.wait()
@@ -768,11 +774,14 @@ async def test_ui_copy_url_has_no_success_or_failure_notification() -> None:
 
 
 @pytest.mark.asyncio
-async def test_ui_keeps_last_sign_in_url_copy_prompt_after_open_browser_failure() -> (
-    None
-):
-    _, browser_sign_in_service_factory, _ = build_browser_sign_in_service_factory(
-        outcomes=["completed"], open_browser=lambda _: False
+async def test_ui_keeps_polling_for_sign_in_when_the_browser_cannot_be_opened() -> None:
+    blocker = asyncio.Event()
+
+    async def wait_forever(_: float) -> None:
+        await blocker.wait()
+
+    gateway, browser_sign_in_service_factory, _ = build_browser_sign_in_service_factory(
+        outcomes=["completed"], open_browser=lambda _: False, sleep=wait_forever
     )
     app = _build_browser_onboarding_app(
         browser_sign_in_service_factory=browser_sign_in_service_factory
@@ -782,31 +791,46 @@ async def test_ui_keeps_last_sign_in_url_copy_prompt_after_open_browser_failure(
         await _show_browser_sign_in(pilot)
         await _wait_for(
             lambda: (
-                "Failed to open browser for sign-in."
+                "Waiting for authentication..."
                 in _browser_sign_in_step_text(
                     _active_browser_sign_in_step_card(app.screen)
                 )
             ),
             pilot,
         )
+
+        assert gateway.poll_calls > 0
+        assert "Browser not opened" in _browser_sign_in_step_text(
+            _browser_sign_in_step_card(app.screen, BrowserSignInStep.OPEN)
+        )
         assert _browser_sign_in_hint(app.screen) == (
-            "Press r to retry - Press m to enter API key manually - Esc to cancel"
+            "Press m to enter API key manually - Esc to cancel"
         )
         _assert_browser_sign_in_shortcuts_styled(app.screen)
         url_text = _browser_sign_in_url_text(app.screen)
         assert "If your browser did not open, copy this URL (press c)" in url_text
         assert "process-1" not in url_text
 
+    blocker.set()
+
 
 @pytest.mark.asyncio
-async def test_ui_copies_last_browser_sign_in_url_after_open_browser_failure() -> None:
+async def test_ui_completes_sign_in_from_the_copied_url_when_the_browser_cannot_open() -> (
+    None
+):
     copied_urls: list[str] = []
+    signed_in_in_another_browser = asyncio.Event()
 
     def copy_sign_in_url(url: str) -> None:
         copied_urls.append(url)
 
+    async def wait_until_signed_in(_: float) -> None:
+        await signed_in_in_another_browser.wait()
+
     _, browser_sign_in_service_factory, _ = build_browser_sign_in_service_factory(
-        outcomes=["completed"], open_browser=lambda _: False
+        outcomes=["completed"],
+        open_browser=lambda _: False,
+        sleep=wait_until_signed_in,
     )
     app = _build_browser_onboarding_app(
         browser_sign_in_service_factory=browser_sign_in_service_factory,
@@ -818,10 +842,12 @@ async def test_ui_copies_last_browser_sign_in_url_after_open_browser_failure() -
         await _wait_for(
             lambda: "copy this URL" in _browser_sign_in_url_text(app.screen), pilot
         )
-
         await pilot.press("c")
+        signed_in_in_another_browser.set()
+        await _wait_for(lambda: app.return_value is not None, pilot, timeout=2.0)
 
     assert copied_urls == [_expected_browser_sign_in_url()]
+    assert app.return_value == "completed"
 
 
 @pytest.mark.asyncio
